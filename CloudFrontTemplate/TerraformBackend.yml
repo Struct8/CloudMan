@@ -183,6 +183,34 @@ Parameters:
     Type: String
     Default: ""
 
+  RepositoryOwnerId:
+    Description: >-
+      The numeric ID GitHub gives the owner of the repository, the organization or
+      the user. Empty leaves this check out of the role's trust. The ID does not
+      change when the owner is renamed, and GitHub never gives it to another
+      account. Important: with the ID set, the role refuses a run of a repository
+      whose owner has the same name but a different ID, such as an account
+      registered after this owner was renamed or deleted. Struct8 fills this in
+      from GitHub when it prepares the backend.
+    Type: String
+    Default: ""
+    AllowedPattern: "^([1-9][0-9]{0,19})?$"
+    ConstraintDescription: Must be empty or the ID, digits only.
+
+  RepositoryId:
+    Description: >-
+      The numeric ID GitHub gives the repository. Empty leaves this check out of
+      the role's trust. The ID does not change when the repository is renamed or
+      transferred, and GitHub never gives it to another repository. Important:
+      with the ID set, the role refuses a run of a repository that has the same
+      name but a different ID, such as one created after this repository was
+      renamed or deleted. Struct8 fills this in from GitHub when it prepares the
+      backend.
+    Type: String
+    Default: ""
+    AllowedPattern: "^([1-9][0-9]{0,19})?$"
+    ConstraintDescription: Must be empty or the ID, digits only.
+
 Conditions:
   ShouldCreateS3: !Equals [ !Ref CreateS3Bucket, "true" ]
   HasS3BucketName: !Not [ !Equals [ !Ref S3BucketName, "" ] ]
@@ -200,6 +228,8 @@ Conditions:
   ShouldCreateOIDC: !Equals [ !Ref CreateOIDCProvider, "true" ]
   ShouldRequireEngineWorkflow: !Equals [ !Ref RequireEngineWorkflow, "true" ]
   HasSubjectRepoSegment: !Not [ !Equals [ !Ref SubjectRepoSegment, "" ] ]
+  HasRepositoryOwnerId: !Not [ !Equals [ !Ref RepositoryOwnerId, "" ] ]
+  HasRepositoryId: !Not [ !Equals [ !Ref RepositoryId, "" ] ]
   ShouldAllowLocalEngineWorkflow: !And
     - !Condition ShouldRequireEngineWorkflow
     - !Equals [ !Ref AllowLocalEngineWorkflow, "true" ]
@@ -385,10 +415,24 @@ Resources:
             # and a customer who writes it by hand may spell it otherwise. IAM's
             # StringEquals is case-sensitive; GitHub owner and repository names are
             # not.
+            #
+            # THE IDS (RepositoryOwnerId, RepositoryId), in both branches. A name
+            # freed by a rename or a deletion can be registered by another account,
+            # and `sub` names the repository by its names unless it was created,
+            # renamed or transferred after 2026-07-15. AWS STS reads the
+            # repository_owner_id and repository_id claims as condition keys since
+            # 2026-02-02, and GitHub puts both in every token, so checking them
+            # changes no run of this repository: it refuses only a repository with
+            # the same names and other IDs. They sit in the StringEquals of aud, and
+            # the keys of one condition block must all match. Empty, AWS::NoValue
+            # drops the key, and the trust is the one of a stack created before
+            # these parameters existed.
             Condition: !If
               - ShouldRequireEngineWorkflow
               - StringEquals:
                   token.actions.githubusercontent.com:aud: "sts.amazonaws.com"
+                  token.actions.githubusercontent.com:repository_owner_id: !If [ HasRepositoryOwnerId, !Ref RepositoryOwnerId, !Ref AWS::NoValue ]
+                  token.actions.githubusercontent.com:repository_id: !If [ HasRepositoryId, !Ref RepositoryId, !Ref AWS::NoValue ]
                 StringEqualsIgnoreCase:
                   token.actions.githubusercontent.com:sub:
                     - !Sub
@@ -445,6 +489,8 @@ Resources:
               # only, which is exactly what "flag off" already admits.
               - StringEquals:
                   token.actions.githubusercontent.com:aud: "sts.amazonaws.com"
+                  token.actions.githubusercontent.com:repository_owner_id: !If [ HasRepositoryOwnerId, !Ref RepositoryOwnerId, !Ref AWS::NoValue ]
+                  token.actions.githubusercontent.com:repository_id: !If [ HasRepositoryId, !Ref RepositoryId, !Ref AWS::NoValue ]
                 StringLike:
                   token.actions.githubusercontent.com:sub:
                     - !Sub
