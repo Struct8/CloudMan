@@ -28,6 +28,21 @@ RESOURCE_ID_COLUMN = 'lineItem/ResourceId'
 UNTAGGABLE_PRODUCT_CODE = 'AmazonVPC'
 UNTAGGABLE_USAGE_TYPE_PATTERN = 'PublicIPv4'
 
+# Credits (promotional, migration, partner programs) are lines with no tag, no
+# resource id and the UsageType of the usage they pay for. Summed into
+# "Untagged" under that UsageType, a credit cancelled the untagged usage of the
+# same type, and the file kept neither: a subscription paid by a credit was
+# stored as zero, and the account total read the invoice after credits while
+# every resource read its cost before them. Credit lines go to their own
+# structures instead (CREDITS_DAILY_KEY and CREDITS_MONTHLY_KEY, keyed by the
+# line item type, in the same shape as daily_costs), so daily_costs holds usage
+# before credits.
+LINE_ITEM_TYPE_COLUMN = 'lineItem/LineItemType'
+CREDIT_LINE_ITEM_TYPES = {'Credit'}
+CREDITS_DAILY_KEY = 'daily_credits'
+CREDITS_MONTHLY_KEY = 'monthly_credits'
+UNTAGGED_KEY = 'Untagged'
+
 CUR_BUCKET_NAME_FALLBACK = os.environ.get('AWS_S3_BUCKET_NAME_0') or os.environ.get('AWS_S3_BUCKET_TARGET_NAME_0')
 CONSOLIDATED_BUCKET_NAME = os.environ.get('AWS_S3_BUCKET_TARGET_NAME_0') or CUR_BUCKET_NAME_FALLBACK
 CONSOLIDATED_KEY = os.getenv("CONSOLIDATED_KEY", "consolidated-costs/daily_costs_by_tag.json")
@@ -128,6 +143,8 @@ def build_description():
         f"Daily costs (last {DAYS_TO_RETAIN} days) aggregated by tag '{RESOURCE_TAG_KEY}' in "
         f"'daily_costs' and by resourceId in 'resources_by_id'; monthly costs (last "
         f"{MONTHS_TO_RETAIN} months) in 'monthly_costs' and 'monthly_resources_by_id'. "
+        f"Costs are before credits: credit lines are in '{CREDITS_DAILY_KEY}' and "
+        f"'{CREDITS_MONTHLY_KEY}', by line item type. "
         f"A month carrying \"Partial\": true was consolidated without its full daily data."
     )
 
@@ -161,6 +178,10 @@ def load_consolidated_data(bucket, key):
         # DAYS_TO_RETAIN dias e não sobrava nada no histórico.
         if "monthly_resources_by_id" not in data:
             data["monthly_resources_by_id"] = {}
+        if CREDITS_DAILY_KEY not in data:
+            data[CREDITS_DAILY_KEY] = {}
+        if CREDITS_MONTHLY_KEY not in data:
+            data[CREDITS_MONTHLY_KEY] = {}
         if "metadata" not in data:
             data["metadata"] = {}
 
@@ -181,7 +202,9 @@ def load_consolidated_data(bucket, key):
             "daily_costs": {},
             "monthly_costs": {},
             "resources_by_id": {},
-            "monthly_resources_by_id": {}
+            "monthly_resources_by_id": {},
+            CREDITS_DAILY_KEY: {},
+            CREDITS_MONTHLY_KEY: {}
         }
     except Exception as e:
         print(f"ERROR: Failed to load consolidated data from s3://{bucket}/{key}. Error: {e}")
@@ -348,6 +371,8 @@ def process_single_csv_file(bucket_name, object_key, fallback_date, resource_nam
     # NOVO: índice secundário por resourceId, só preenchido pra linhas que
     # ficam SEM tag (ver loop abaixo) -- ver comentário em load_consolidated_data.
     daily_costs_by_resource_id = {}
+    # Credit lines, by line item type -- see CREDIT_LINE_ITEM_TYPES.
+    daily_credits = {}
     currency_code = None
     body = None
     text_stream = None
@@ -440,6 +465,11 @@ def process_single_csv_file(bucket_name, object_key, fallback_date, resource_nam
             active_account = row.get(USAGE_ACCOUNT_COLUMN) or 'UnknownAccount'
             usage_key = f"{usage_type}@{active_account}"
 
+            line_item_type = row.get(LINE_ITEM_TYPE_COLUMN) or ''
+            if line_item_type in CREDIT_LINE_ITEM_TYPES:
+                _accumulate_cost_entry(daily_credits, line_item_type, usage_date, product_code, usage_key, cost)
+                continue
+
             _accumulate_cost_entry(daily_costs_by_tag, tag_value, usage_date, product_code, usage_key, cost)
 
             # NOVO: linha ainda SEM tag (recurso importado sem cost-allocation
@@ -457,11 +487,11 @@ def process_single_csv_file(bucket_name, object_key, fallback_date, resource_nam
                 f"WARN: {skipped_undated_rows} linha(s) com custo foram descartadas por não terem "
                 f"data utilizável ({USAGE_START_DATE_COLUMN} ausente e sem fallback do manifesto)."
             )
-        return daily_costs_by_tag, daily_costs_by_resource_id, currency_code
+        return daily_costs_by_tag, daily_costs_by_resource_id, daily_credits, currency_code, True
 
     except Exception as e:
         print(f"Error parsing file part {object_key}: {e}")
-        return {}, {}, None
+        return {}, {}, {}, None, False
     finally:
         if text_stream and not text_stream.closed:
             try: text_stream.close()
@@ -494,6 +524,53 @@ def merge_batch_into_temp(temp_dict, csv_costs, touched_months):
                         for usage_type, cost_val in prod_data.items():
                             existing_val = temp_dict[key_value][d_str]["CostsByProduct"][prod_code].get(usage_type, Decimal('0.0'))
                             temp_dict[key_value][d_str]["CostsByProduct"][prod_code][usage_type] = existing_val + cost_val
+
+
+def billing_period_days(manifest):
+    """The days of the manifest's billing period, from `start` up to but not
+    including `end` (both "YYYYMMDDT000000.000Z"), as 'YYYY-MM-DD' strings.
+    Empty when either end is missing or malformed."""
+    period = manifest.get("billingPeriod") or {}
+    bounds = []
+    for edge in (period.get("start"), period.get("end")):
+        match = re.match(r'(\d{4})(\d{2})(\d{2})', str(edge or ""))
+        if not match:
+            return set()
+        try:
+            bounds.append(datetime.strptime("".join(match.groups()), '%Y%m%d').date())
+        except ValueError:
+            return set()
+    start, end = bounds
+    days = set()
+    day = start
+    while day < end:
+        days.add(day.strftime(DATE_FORMAT))
+        day += timedelta(days=1)
+    return days
+
+
+def clear_period_days(structure, key_values, period_days):
+    """Removes the days of `period_days` from the given keys of `structure`
+    (shape `{key: {date: {...}}}`), and a key left with no day. Returns how many
+    days were removed.
+
+    A manifest holds its whole billing period, so after the merge a day of the
+    period that is not in the manifest should not be in the file. The merge only
+    writes the days it brings, which left two kinds of stale day once credit
+    lines moved out of "Untagged": an "Untagged" day whose only untagged lines
+    were credits, written negative by the versions that summed credits there,
+    and a credit day the AWS later took back."""
+    removed = 0
+    for key_value in key_values:
+        dates = structure.get(key_value)
+        if not dates:
+            continue
+        for date_str in [d for d in dates if d in period_days]:
+            del dates[date_str]
+            removed += 1
+        if not dates:
+            del structure[key_value]
+    return removed
 
 
 def prune_daily_structure(consolidated_data, structure_key, cutoff_date):
@@ -725,6 +802,8 @@ def lambda_handler(event, context):
     temp_aggregated_costs = {}
     # NOVO: acumulador temporário do índice por resourceId (só linhas sem tag).
     temp_aggregated_resource_costs = {}
+    temp_aggregated_credits = {}
+    all_parts_parsed = True
     final_currency_code = None
     touched_months = set()
     # Compartilhado entre TODOS os arquivos CSV deste manifesto -- ver
@@ -732,21 +811,25 @@ def lambda_handler(event, context):
     resource_name_cache = {}
 
     for csv_key in report_keys:
-        csv_costs, csv_resource_costs, csv_currency = process_single_csv_file(
+        csv_costs, csv_resource_costs, csv_credits, csv_currency, csv_parsed = process_single_csv_file(
             cur_bucket_name, csv_key, processing_date_str, resource_name_cache
         )
         if csv_currency:
             final_currency_code = csv_currency
+        if not csv_parsed:
+            all_parts_parsed = False
 
         # `touched_months` hoje serve só para log: a consolidação mensal varre
         # todos os meses presentes no diário, não apenas os deste manifesto --
         # ver rebuild_monthly_costs.
         merge_batch_into_temp(temp_aggregated_costs, csv_costs, touched_months)
         merge_batch_into_temp(temp_aggregated_resource_costs, csv_resource_costs, touched_months)
+        merge_batch_into_temp(temp_aggregated_credits, csv_credits, touched_months)
 
     # Serializar decimais temporários para float/string
     daily_costs_data = json.loads(json.dumps(temp_aggregated_costs, default=decimal_default))
     resource_costs_data = json.loads(json.dumps(temp_aggregated_resource_costs, default=decimal_default))
+    credits_data = json.loads(json.dumps(temp_aggregated_credits, default=decimal_default))
 
     # 3. Carregar dados consolidados existentes do S3
     try:
@@ -754,8 +837,22 @@ def lambda_handler(event, context):
     except Exception as e:
         return {'statusCode': 500, 'body': f'Failed to load consolidated data: {str(e)}'}
 
-    # 4. Mesclar novos dados na estrutura "daily_costs"
     daily_key = 'daily_costs'
+
+    # 3b. The days of this billing period in "Untagged" and in the credits are
+    # rewritten from this manifest alone -- see clear_period_days. Skipped when a
+    # part of the report failed to parse: the new data would be incomplete, and
+    # clearing would lose days the merge cannot write back.
+    period_days = billing_period_days(manifest)
+    stale_days_removed = 0
+    if all_parts_parsed and period_days:
+        stale_days_removed += clear_period_days(consolidated_data[daily_key], [UNTAGGED_KEY], period_days)
+        credits_structure = consolidated_data[CREDITS_DAILY_KEY]
+        stale_days_removed += clear_period_days(credits_structure, list(credits_structure.keys()), period_days)
+    elif not all_parts_parsed:
+        print("WARN: a part of the report failed to parse; the days of the period were merged without clearing.")
+
+    # 4. Mesclar novos dados na estrutura "daily_costs"
     updated_tags_count = 0
     for tag_value, dates_dict in daily_costs_data.items():
         if tag_value not in consolidated_data[daily_key]:
@@ -774,11 +871,19 @@ def lambda_handler(event, context):
         for date_str, day_data in dates_dict.items():
             consolidated_data[resources_key][resource_id_value][date_str] = day_data
 
+    # Same merge for the credit lines.
+    for line_item_type, dates_dict in credits_data.items():
+        credit_dates = consolidated_data[CREDITS_DAILY_KEY].setdefault(line_item_type, {})
+        for date_str, day_data in dates_dict.items():
+            credit_dates[date_str] = day_data
+
     # 5. Determinar a janela diária realmente presente no arquivo -------------
     # `window_start` é a data mais antiga que AINDA está no diário (antes da poda
     # deste ciclo) -- é ela que diz se um mês pode ser reconsolidado sem truncar
     # o histórico. `reference_date` continua sendo a mais recente, base das podas.
-    window_start, reference_date = _daily_window(consolidated_data, (daily_key, resources_key))
+    window_start, reference_date = _daily_window(
+        consolidated_data, (daily_key, resources_key, CREDITS_DAILY_KEY)
+    )
 
     if reference_date is None:
         reference_date = datetime.now(timezone.utc).date()
@@ -797,14 +902,19 @@ def lambda_handler(event, context):
     resource_monthly_stats = rebuild_monthly_costs(
         consolidated_data, resources_key, monthly_resources_key, window_start
     )
+    credits_monthly_stats = rebuild_monthly_costs(
+        consolidated_data, CREDITS_DAILY_KEY, CREDITS_MONTHLY_KEY, window_start
+    )
     print(f"Monthly rebuild by tag: {monthly_stats}")
     print(f"Monthly rebuild by resourceId: {resource_monthly_stats}")
+    print(f"Monthly rebuild of credits: {credits_monthly_stats}")
 
     # 7. Podar dados diários antigos -- mesma janela nos dois índices.
     print(f"Starting pruning of daily data older than {DAYS_TO_RETAIN} days...")
     cutoff_date = reference_date - timedelta(days=DAYS_TO_RETAIN)
     dates_removed_count = prune_daily_structure(consolidated_data, daily_key, cutoff_date)
     resource_dates_removed_count = prune_daily_structure(consolidated_data, resources_key, cutoff_date)
+    credit_dates_removed_count = prune_daily_structure(consolidated_data, CREDITS_DAILY_KEY, cutoff_date)
     print(f"Pruned {dates_removed_count} daily_costs entries and {resource_dates_removed_count} resources_by_id entries.")
 
     # 8. Podar agregados mensais antigos (mais velhos que MONTHS_TO_RETAIN meses)
@@ -822,6 +932,7 @@ def lambda_handler(event, context):
     resource_months_removed_count = prune_monthly_structure(
         consolidated_data, monthly_resources_key, cutoff_month_str
     )
+    prune_monthly_structure(consolidated_data, CREDITS_MONTHLY_KEY, cutoff_month_str)
     print(f"Pruned {months_removed_count} monthly_costs entries and {resource_months_removed_count} monthly_resources_by_id entries.")
 
     # Atualizar Metadados Globais do JSON
@@ -861,6 +972,10 @@ def lambda_handler(event, context):
             'monthly_records_removed': months_removed_count,
             'resource_monthly_records_removed': resource_months_removed_count,
             'monthly_rebuild_by_tag': monthly_stats,
-            'monthly_rebuild_by_resource_id': resource_monthly_stats
+            'monthly_rebuild_by_resource_id': resource_monthly_stats,
+            'credit_types_updated': len(credits_data),
+            'credit_dates_removed': credit_dates_removed_count,
+            'monthly_rebuild_of_credits': credits_monthly_stats,
+            'stale_period_days_removed': stale_days_removed
         })
     }
