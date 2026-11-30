@@ -154,6 +154,11 @@ Resources:
               - "wellarchitected:ListTagsForResource"
               - "wellarchitected:ListWorkloads"
             Resource: "*"
+          - Sid: "ApiGatewayRestApi"
+            Effect: "Allow"
+            Action: "apigateway:GET"
+            Resource:
+              - "arn:aws:apigateway:*::/restapis/*"
 
   Struct8AccountReviewDenyPolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -169,7 +174,6 @@ Resources:
             Effect: "Deny"
             Action:
               - "airflow:GetEnvironment"
-              - "apigateway:GET"
               - "apprunner:DescribeService"
               - "appsync:ListApiKeys"
               - "autoscaling:DescribeLaunchConfigurations"
@@ -216,7 +220,6 @@ Resources:
               - "kms:Decrypt"
               - "lambda:GetFunction"
               - "lambda:GetFunctionConfiguration"
-              - "lambda:ListFunctions"
               - "lambda:ListVersionsByFunction"
               - "lightsail:GetContainerServices"
               - "mq:DescribeConfigurationRevision"
@@ -241,6 +244,14 @@ Resources:
               - "ssm:ListCommands"
               - "states:DescribeStateMachine"
             Resource: "*"
+          - Sid: "ApiGatewayKeyValues"
+            Effect: "Deny"
+            Action: "apigateway:GET"
+            Resource:
+              - "arn:aws:apigateway:*::/apikeys"
+              - "arn:aws:apigateway:*::/apikeys/*"
+              - "arn:aws:apigateway:*::/usageplans/*/keys"
+              - "arn:aws:apigateway:*::/usageplans/*/keys/*"
 
 Outputs:
   RoleArn:
