@@ -43,6 +43,31 @@ CREDITS_DAILY_KEY = 'daily_credits'
 CREDITS_MONTHLY_KEY = 'monthly_credits'
 UNTAGGED_KEY = 'Untagged'
 
+# Usage the account was not billed for: a `Usage` line with UnblendedCost 0 --
+# free tier, free trial, always-free usage. These lines used to be dropped, so a
+# resource inside the free tier showed nothing, and a service in its free trial
+# (Security Hub, GuardDuty, Inspector, Macie) looked unused. They go to their own
+# structures, keyed and shaped as daily_costs, and nothing that adds up the bill
+# reads them:
+# - COVERED_COSTS_KEY holds what the usage costs at list price
+#   (pricing/publicOnDemandCost), the field the frontend reads as the usage
+#   inside the included amounts (`covered_costs`, as in the Cloudflare report).
+#   It is 0 for a free-trial usage type: AWS bills the trial under a usage type of
+#   its own (USE1-FreeComplianceCheck), whose list price is 0.
+# - COVERED_USAGE_KEY holds the quantity (lineItem/UsageAmount) in place of the
+#   cost, and `TotalUnblendedCost` is the sum of those quantities, read by no one.
+#   The unit of each usage type is in metadata.usage_units (pricing/unit).
+# Daily only, pruned with daily_costs: no monthly aggregate.
+# Measured on the CUR of December 2026: 1047 of the 2141 Usage lines cost 0, 805
+# of them with a list price.
+PUBLIC_COST_COLUMN = 'pricing/publicOnDemandCost'
+USAGE_AMOUNT_COLUMN = 'lineItem/UsageAmount'
+PRICING_UNIT_COLUMN = 'pricing/unit'
+COVERED_LINE_ITEM_TYPES = {'Usage'}
+COVERED_COSTS_KEY = 'covered_costs'
+COVERED_USAGE_KEY = 'covered_usage'
+USAGE_UNITS_METADATA_KEY = 'usage_units'
+
 CUR_BUCKET_NAME_FALLBACK = os.environ.get('AWS_S3_BUCKET_NAME_0') or os.environ.get('AWS_S3_BUCKET_TARGET_NAME_0')
 CONSOLIDATED_BUCKET_NAME = os.environ.get('AWS_S3_BUCKET_TARGET_NAME_0') or CUR_BUCKET_NAME_FALLBACK
 CONSOLIDATED_KEY = os.getenv("CONSOLIDATED_KEY", "consolidated-costs/daily_costs_by_tag.json")
@@ -145,6 +170,9 @@ def build_description():
         f"{MONTHS_TO_RETAIN} months) in 'monthly_costs' and 'monthly_resources_by_id'. "
         f"Costs are before credits: credit lines are in '{CREDITS_DAILY_KEY}' and "
         f"'{CREDITS_MONTHLY_KEY}', by line item type. "
+        f"Usage lines billed at 0 (free tier, free trial) are in '{COVERED_COSTS_KEY}', at list "
+        f"price, and '{COVERED_USAGE_KEY}', as quantities in the units of metadata.{USAGE_UNITS_METADATA_KEY}; "
+        f"daily only, and in no total. "
         f"A month carrying \"Partial\": true was consolidated without its full daily data."
     )
 
@@ -182,6 +210,10 @@ def load_consolidated_data(bucket, key):
             data[CREDITS_DAILY_KEY] = {}
         if CREDITS_MONTHLY_KEY not in data:
             data[CREDITS_MONTHLY_KEY] = {}
+        if COVERED_COSTS_KEY not in data:
+            data[COVERED_COSTS_KEY] = {}
+        if COVERED_USAGE_KEY not in data:
+            data[COVERED_USAGE_KEY] = {}
         if "metadata" not in data:
             data["metadata"] = {}
 
@@ -204,7 +236,9 @@ def load_consolidated_data(bucket, key):
             "resources_by_id": {},
             "monthly_resources_by_id": {},
             CREDITS_DAILY_KEY: {},
-            CREDITS_MONTHLY_KEY: {}
+            CREDITS_MONTHLY_KEY: {},
+            COVERED_COSTS_KEY: {},
+            COVERED_USAGE_KEY: {}
         }
     except Exception as e:
         print(f"ERROR: Failed to load consolidated data from s3://{bucket}/{key}. Error: {e}")
@@ -373,6 +407,10 @@ def process_single_csv_file(bucket_name, object_key, fallback_date, resource_nam
     daily_costs_by_resource_id = {}
     # Credit lines, by line item type -- see CREDIT_LINE_ITEM_TYPES.
     daily_credits = {}
+    # Usage billed at 0, at list price and as quantities -- see COVERED_COSTS_KEY.
+    covered_costs = {}
+    covered_usage = {}
+    usage_units = {}
     currency_code = None
     body = None
     text_stream = None
@@ -451,6 +489,19 @@ def process_single_csv_file(bucket_name, object_key, fallback_date, resource_nam
                 cost = Decimal('0.0')
 
             if cost == Decimal('0.0'):
+                # Not billed: kept apart, at list price and as a quantity, and in
+                # no total -- see COVERED_COSTS_KEY. A line with neither (a tax line
+                # at 0, a usage of nothing) is dropped as before.
+                if (row.get(LINE_ITEM_TYPE_COLUMN) or '') in COVERED_LINE_ITEM_TYPES and usage_date is not None:
+                    public_cost = _to_decimal(row.get(PUBLIC_COST_COLUMN) or '0')
+                    amount = _to_decimal(row.get(USAGE_AMOUNT_COLUMN) or '0')
+                    if public_cost != Decimal('0.0') or amount != Decimal('0.0'):
+                        free_key = f"{usage_type}@{row.get(USAGE_ACCOUNT_COLUMN) or 'UnknownAccount'}"
+                        _accumulate_cost_entry(covered_costs, tag_value, usage_date, product_code, free_key, public_cost)
+                        _accumulate_cost_entry(covered_usage, tag_value, usage_date, product_code, free_key, amount)
+                        unit = row.get(PRICING_UNIT_COLUMN)
+                        if unit:
+                            usage_units[usage_type] = unit
                 continue
 
             # Linha com custo real mas sem nenhuma data utilizável (nem a da
@@ -487,11 +538,14 @@ def process_single_csv_file(bucket_name, object_key, fallback_date, resource_nam
                 f"WARN: {skipped_undated_rows} linha(s) com custo foram descartadas por não terem "
                 f"data utilizável ({USAGE_START_DATE_COLUMN} ausente e sem fallback do manifesto)."
             )
-        return daily_costs_by_tag, daily_costs_by_resource_id, daily_credits, currency_code, True
+        return (
+            daily_costs_by_tag, daily_costs_by_resource_id, daily_credits,
+            (covered_costs, covered_usage, usage_units), currency_code, True
+        )
 
     except Exception as e:
         print(f"Error parsing file part {object_key}: {e}")
-        return {}, {}, {}, None, False
+        return {}, {}, {}, ({}, {}, {}), None, False
     finally:
         if text_stream and not text_stream.closed:
             try: text_stream.close()
@@ -803,6 +857,9 @@ def lambda_handler(event, context):
     # NOVO: acumulador temporário do índice por resourceId (só linhas sem tag).
     temp_aggregated_resource_costs = {}
     temp_aggregated_credits = {}
+    temp_covered_costs = {}
+    temp_covered_usage = {}
+    usage_units = {}
     all_parts_parsed = True
     final_currency_code = None
     touched_months = set()
@@ -811,9 +868,14 @@ def lambda_handler(event, context):
     resource_name_cache = {}
 
     for csv_key in report_keys:
-        csv_costs, csv_resource_costs, csv_credits, csv_currency, csv_parsed = process_single_csv_file(
+        csv_costs, csv_resource_costs, csv_credits, csv_free, csv_currency, csv_parsed = process_single_csv_file(
             cur_bucket_name, csv_key, processing_date_str, resource_name_cache
         )
+        csv_covered_costs, csv_covered_usage, csv_units = csv_free
+        # Not in touched_months: free usage rebuilds no month.
+        merge_batch_into_temp(temp_covered_costs, csv_covered_costs, set())
+        merge_batch_into_temp(temp_covered_usage, csv_covered_usage, set())
+        usage_units.update(csv_units)
         if csv_currency:
             final_currency_code = csv_currency
         if not csv_parsed:
@@ -830,6 +892,8 @@ def lambda_handler(event, context):
     daily_costs_data = json.loads(json.dumps(temp_aggregated_costs, default=decimal_default))
     resource_costs_data = json.loads(json.dumps(temp_aggregated_resource_costs, default=decimal_default))
     credits_data = json.loads(json.dumps(temp_aggregated_credits, default=decimal_default))
+    covered_costs_data = json.loads(json.dumps(temp_covered_costs, default=decimal_default))
+    covered_usage_data = json.loads(json.dumps(temp_covered_usage, default=decimal_default))
 
     # 3. Carregar dados consolidados existentes do S3
     try:
@@ -849,6 +913,11 @@ def lambda_handler(event, context):
         stale_days_removed += clear_period_days(consolidated_data[daily_key], [UNTAGGED_KEY], period_days)
         credits_structure = consolidated_data[CREDITS_DAILY_KEY]
         stale_days_removed += clear_period_days(credits_structure, list(credits_structure.keys()), period_days)
+        # Free usage too, under every key: a manifest holds the whole period, and
+        # a resource that left the free tier in it must not keep its free days.
+        for free_key in (COVERED_COSTS_KEY, COVERED_USAGE_KEY):
+            free_structure = consolidated_data[free_key]
+            stale_days_removed += clear_period_days(free_structure, list(free_structure.keys()), period_days)
     elif not all_parts_parsed:
         print("WARN: a part of the report failed to parse; the days of the period were merged without clearing.")
 
@@ -876,6 +945,14 @@ def lambda_handler(event, context):
         credit_dates = consolidated_data[CREDITS_DAILY_KEY].setdefault(line_item_type, {})
         for date_str, day_data in dates_dict.items():
             credit_dates[date_str] = day_data
+
+    # Same merge for the free usage, and the unit of each usage type it names.
+    for free_key, free_data in ((COVERED_COSTS_KEY, covered_costs_data), (COVERED_USAGE_KEY, covered_usage_data)):
+        for key_value, dates_dict in free_data.items():
+            free_dates = consolidated_data[free_key].setdefault(key_value, {})
+            for date_str, day_data in dates_dict.items():
+                free_dates[date_str] = day_data
+    consolidated_data.setdefault('metadata', {}).setdefault(USAGE_UNITS_METADATA_KEY, {}).update(usage_units)
 
     # 5. Determinar a janela diária realmente presente no arquivo -------------
     # `window_start` é a data mais antiga que AINDA está no diário (antes da poda
@@ -915,6 +992,8 @@ def lambda_handler(event, context):
     dates_removed_count = prune_daily_structure(consolidated_data, daily_key, cutoff_date)
     resource_dates_removed_count = prune_daily_structure(consolidated_data, resources_key, cutoff_date)
     credit_dates_removed_count = prune_daily_structure(consolidated_data, CREDITS_DAILY_KEY, cutoff_date)
+    free_dates_removed_count = prune_daily_structure(consolidated_data, COVERED_COSTS_KEY, cutoff_date)
+    prune_daily_structure(consolidated_data, COVERED_USAGE_KEY, cutoff_date)
     print(f"Pruned {dates_removed_count} daily_costs entries and {resource_dates_removed_count} resources_by_id entries.")
 
     # 8. Podar agregados mensais antigos (mais velhos que MONTHS_TO_RETAIN meses)
@@ -976,6 +1055,8 @@ def lambda_handler(event, context):
             'credit_types_updated': len(credits_data),
             'credit_dates_removed': credit_dates_removed_count,
             'monthly_rebuild_of_credits': credits_monthly_stats,
-            'stale_period_days_removed': stale_days_removed
+            'stale_period_days_removed': stale_days_removed,
+            'free_usage_keys_updated': len(covered_costs_data),
+            'free_usage_dates_removed': free_dates_removed_count
         })
     }
