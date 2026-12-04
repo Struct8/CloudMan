@@ -531,14 +531,15 @@ Resources:
                   - "iam:AddClientIDToOpenIDConnectProvider"
                   - "iam:RemoveClientIDFromOpenIDConnectProvider"
                 Resource: !Sub "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
-              # Struct8 has no CloudTrail resource in its catalog, so denying this
-              # cannot block a deploy -- it only stops a deploy from erasing its trail.
+              # A deploy cannot turn a trail's logging off. Creating, changing and
+              # deleting trails stay open: the catalog has aws_cloudtrail, and the
+              # provider calls PutEventSelectors for a trail with selectors,
+              # UpdateTrail when a trail's settings change, and DeleteTrail on destroy
+              # and to replace a trail a failed apply left tainted. A trail drawn with
+              # enable_logging off fails at apply.
               - Effect: Deny
                 Action:
                   - "cloudtrail:StopLogging"
-                  - "cloudtrail:DeleteTrail"
-                  - "cloudtrail:UpdateTrail"
-                  - "cloudtrail:PutEventSelectors"
                 Resource: "*"
               # The state bucket cannot be deleted by a run that uses this role, whatever
               # the workspace's Terraform says, including a bucket that existed before
