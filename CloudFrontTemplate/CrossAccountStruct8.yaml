@@ -1,6 +1,6 @@
 
 AWSTemplateFormatVersion: "2010-09-09"
-Description: "Struct8 Connection: Creates a Cross-Account IAM Role that reads the configuration of the account, without reading its data or secrets."
+Description: "Struct8 Connection: Creates a Cross-Account IAM Role that reads the configuration of the account, without reading its data or secrets. "
 
 Parameters:
   ExternalID:
